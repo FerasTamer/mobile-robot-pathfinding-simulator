@@ -25,6 +25,10 @@ controller** and **time-based kinematic integration**.
 - On-screen telemetry: `v_L`, `v_R`, `v`, `ω`, simulated time and current waypoint.
 - Trail of the robot's actual trajectory drawn over the planned path.
 - Vector fallback drawing of the robot if `assets/robot.png` is missing.
+- **Path-tracking controllers**: Pure Pursuit, Stanley and a Lyapunov-based (Kanayama) tracking
+  controller, with a reproducible benchmark (speed, initial offset, motor lag, localisation noise).
+- Live controller switching in the GUI (keys `0`–`3`), showing the smoothed reference path, Kanayama's
+  virtual reference robot and the cross-track error.
 - Unit and headless integration tests (pytest).
 
 ## Screenshots
@@ -126,6 +130,148 @@ there) and taking the centre of every other cell, so the goal appears exactly on
 
 ---
 
+## Path tracking: comparing three controllers
+
+The go-to-point law above is enough to reach a goal, but it does not try to stay *on* the path. The
+[`robot_sim/tracking/`](robot_sim/tracking/) package adds three standard path-tracking controllers, a
+headless closed-loop simulation and a reproducible benchmark that compares them on the same robot
+(`L = 0.30 m`, wheel limit `0.80 m/s`).
+
+![Trajectories of the three controllers](docs/tracking/trajectories.png)
+
+### Reference path
+
+A planned path is turned into an arc-length parameterised [`ReferencePath`](robot_sim/tracking/reference_path.py):
+a uniformly resampled polyline (2 cm spacing) storing, for every vertex, the arc length `s`, the tangent
+heading `θ_p(s)` and the signed curvature `κ(s)` (positive = turning left). The A\* cell path is first
+smoothed with Chaikin corner cutting ([`planning.py`](robot_sim/tracking/planning.py)), because the robot
+cannot turn 90° on the spot at constant speed.
+
+The robot is projected onto the path with a local search around the previous projection, which gives the
+**signed cross-track error** `e` (positive when the robot is left of the path) and keeps the projection
+from jumping to another branch where the path crosses itself (figure eight).
+
+### Controllers
+
+All three return a body twist `(v, ω)`; wheel speeds and saturation are handled as before. Near the end the
+cruise speed `v_ref` is ramped down as `v = min(v_ref, k_stop · remaining distance)`.
+
+**Pure Pursuit** (geometric). Pick the point a look-ahead distance `L_d = max(L_min, T_la · v_ref)` further
+along the path, and drive on the circular arc through it:
+
+```
+α = wrap( atan2(y_la − y, x_la − x) − θ )
+κ_cmd = 2 sin α / ‖p_la − p‖,      ω = v · κ_cmd
+```
+
+**Stanley** (adapted to a unicycle). Stanley's original steering law for car-like robots is
+`δ = e_θ + atan(k e / v)`. A differential-drive robot has no steering angle, so `δ` is used as a heading
+correction with curvature feed-forward:
+
+```
+e_θ = wrap(θ_p − θ),   δ = wrap( e_θ + atan2(−k e, v + v_s) )
+ω = κ(s) · v + K_h · δ
+```
+
+**Kanayama (Lyapunov-based trajectory tracking).** A virtual reference robot moves along the path with
+`ṡ_r = v_r` and `ω_r = κ(s_r) v_r`. With the error expressed in the robot frame,
+
+```
+e_x =  cos θ (x_r − x) + sin θ (y_r − y)
+e_y = −sin θ (x_r − x) + cos θ (y_r − y)
+e_θ = θ_r − θ
+```
+
+the control law (Kanayama et al., 1990) is
+
+```
+v = v_r cos e_θ + k_x e_x
+ω = ω_r + v_r ( k_y e_y + k_θ sin e_θ )
+```
+
+**Stability.** The error dynamics are `ė_x = ω e_y − v + v_r cos e_θ`, `ė_y = −ω e_x + v_r sin e_θ`,
+`ė_θ = ω_r − ω`. Take the candidate
+
+```
+V = ½ (e_x² + e_y²) + (1 − cos e_θ) / k_y   ≥ 0
+```
+
+Substituting the control law, the cross terms `± v_r e_y sin e_θ` cancel and
+
+```
+V̇ = −k_x e_x² − (v_r k_θ / k_y) sin² e_θ   ≤ 0
+```
+
+so `V` never increases. For `v_r > 0` the error converges to zero (Kanayama et al. complete the proof with a
+LaSalle-type argument). The condition `v_r > 0` matters at the end of the path. There the reference stops
+(`v_r = 0`), the law reduces to `v = k_x e_x`, `ω = 0`, and any remaining lateral error can no longer be
+removed. In the experiments the robot has converged long before the end. If it has not, the simulation
+detects the stall and reports the run as failed instead of idling. A terminal pose-regulation law would
+remove this limitation. **The guarantee assumes the commanded `(v, ω)` is applied exactly:** wheel
+saturation and motor lag are outside the proof. A unit test checks numerically that `V` does not increase
+when saturation is disabled, and the recovery experiment plots `V(t)`.
+
+Implementation: [`controllers.py`](robot_sim/tracking/controllers.py). Default gains: Pure Pursuit
+`T_la = 0.8 s`, `L_min = 0.25 m`; Stanley `k = 2`, `K_h = 3`, `v_s = 0.1 m/s`; Kanayama `k_x = 2`,
+`k_y = 25`, `k_θ = 10 = 2√k_y`.
+
+### Experiments
+
+```bash
+pip install -r requirements-experiments.txt
+python experiments/tracking_benchmark.py      # ~30 s; writes docs/tracking/
+```
+
+Every run is listed in [`docs/tracking/results.md`](docs/tracking/results.md) (and `results.csv`).
+Metrics: RMS and maximum cross-track error, settling time into a ±5 cm band, completion time, and control
+effort `∫ω² dt`.
+
+**1. Nominal tracking at 0.4 m/s.** On the smoothed A\* path, Pure Pursuit reaches 22.1 mm RMS error
+(77 mm maximum), while Stanley and Kanayama stay below 1 mm RMS (≤ 3 mm maximum). Pure Pursuit cuts every
+corner because it has no curvature feed-forward and steers towards a point 0.32 m ahead. The other two use
+`κ(s)` explicitly, and they pay for it with about twice the control effort (13.3 vs 6.1 rad²/s).
+
+![Cross-track error, nominal runs](docs/tracking/cross_track_nominal.png)
+
+**2. Recovery from a 0.5 m / 30° initial offset.** Stanley and Kanayama settle into the ±5 cm band in
+2.0 s, and Pure Pursuit in 2.8 s. Pure Pursuit and Stanley overshoot by about 1.4 cm, and Kanayama does
+not overshoot. The right panel shows Kanayama's `V(t)` falling by many orders of magnitude. It is not
+strictly monotonic: in the first 0.1 s the law asks for |ω| ≈ 6.3 rad/s, the 4 rad/s yaw-rate limit and the
+wheel limit clip it, and `V` rises slightly for a few steps. That is outside the proof's assumptions, as
+stated above. Without saturation, the unit test confirms that `V` never increases.
+
+![Recovery from an initial offset](docs/tracking/recovery.png)
+
+**3. Speed.** Above 0.3 m/s Pure Pursuit's error grows steadily with speed, because once the
+look-ahead `T_la · v_ref` exceeds `L_min = 0.25 m` it grows with speed.
+Stanley stays almost flat (1.3 mm RMS at 0.7 m/s). Kanayama degrades sharply above 0.5 m/s (9 mm at 0.6,
+25 mm at 0.7). In the tight corners the wheels saturate, so the robot cannot follow the commanded twist,
+but the time-parameterised reference keeps moving and the robot falls behind it. This is the price of
+*trajectory* tracking compared with *path* following, and it is exactly where the Lyapunov guarantee does
+not apply (saturation).
+
+![Error vs speed](docs/tracking/speed_sweep.png)
+
+**4. Motor lag** (first-order wheel-speed lag `τ`). Stanley and Kanayama degrade gracefully (≈ 0.3 mm →
+14 mm and 11 mm RMS at `τ = 0.3 s`). Pure Pursuit's error *decreases* up to `τ ≈ 0.2 s`. Its corner
+cutting and the lag-induced overshoot partly cancel. This is a coincidence of this path and these gains,
+not a robustness property.
+
+![Robustness to actuator lag](docs/tracking/actuator_lag.png)
+
+**5. Localisation noise.** Zero-mean Gaussian noise is added to the pose the controller sees (5 seeds per
+level). Errors stay small for all three, but control effort rises: at σ = 3 cm, Stanley's effort grows by
+67 %, Kanayama's by 48 %, and Pure Pursuit's by 35 %. High-gain feedback on the lateral error amplifies
+measurement noise, so a better state estimate (e.g. an EKF) pays off directly in smoother control.
+
+![Sensitivity to pose noise](docs/tracking/pose_noise.png)
+
+**Caveats.** The gains are reasonable defaults, not tuned to equal effort or bandwidth, so the comparison
+shows qualitative behaviour rather than a ranking. The model is kinematic. Lag and noise are simple
+stand-ins for motor dynamics and localisation error.
+
+---
+
 ## Project structure
 
 ```
@@ -136,7 +282,10 @@ mobile-robot-pathfinding-simulator/
 │   ├── controller.py       # Go-to-point law and sequential waypoint follower
 │   ├── grid_map.py         # Occupancy grid and cell <-> world conversion
 │   ├── pathfinding.py      # A* and path -> waypoint conversion
-│   └── simulation.py       # Fixed time-step navigation simulation
+│   ├── simulation.py       # Fixed time-step navigation simulation
+│   └── tracking/           # Path tracking: reference path, controllers, closed-loop sim, metrics
+├── experiments/
+│   └── tracking_benchmark.py  # Controller comparison -> docs/tracking/
 ├── tests/                  # pytest unit tests + headless GUI smoke tests
 ├── assets/robot.png        # Robot sprite (optional; a vector fallback is drawn if missing)
 └── docs/                   # Screenshots and demo GIF
@@ -178,6 +327,7 @@ The program can be started from any working directory (assets are located relati
 | `S` | Start / pause the robot |
 | `R` | Reset the robot to the start (keeps the map and path) |
 | `C` | Clear everything |
+| `0` / `1` / `2` / `3` | Controller: go-to-point (original) / Pure Pursuit / Stanley / Kanayama (Lyapunov, default). Resets the robot to the start |
 | `ESC` | Quit |
 
 Editing the map invalidates the current plan; press `SPACE` again to re-plan. The map cannot be edited while
@@ -193,18 +343,25 @@ python -m pytest
 The tests cover the kinematic equations (including exact circular motion and step-size independence),
 angle wrapping, wheel saturation, A\* (shortest path, walls, unreachable goals), waypoint ordering and
 tolerances, frame-rate independence, and headless GUI interaction (using SDL's dummy video driver).
+For path tracking they check path geometry (arc length, curvature, signed lateral error, projection at
+self-intersections), that every controller converges from an offset and tracks a circle, that the
+Kanayama Lyapunov function never increases without saturation, and that motor lag and pose noise behave
+as specified (reproducible with a seed).
 
 ---
 
 ## Limitations
 
-- Kinematic model only: no dynamics, friction, wheel slip, actuator delay or sensor noise.
+- Kinematic model only: no dynamics, friction or wheel slip. The tracking benchmark adds a first-order
+  motor lag and Gaussian pose noise as simple stand-ins.
 - The robot is treated as a point for planning; obstacles are not inflated by the robot's radius, and its
   body may visually overlap an obstacle cell at tight corners. Corner cutting is bounded by the waypoint
   tolerance, and an integration test checks that the robot's centre stays in free cells for a sample map,
   but this is not a formal collision-free guarantee.
 - Planning is 4-connected on a fixed 10 × 10 grid, and the environment is static during execution.
-- The controller is a simple proportional law, not an optimal or model-predictive controller.
+- Kanayama's controller cannot remove error left at the very end of the path (`v_r = 0`). Such runs are
+  detected as stalled.
+- No optimal or model-predictive controller yet.
 
 ## License
 

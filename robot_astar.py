@@ -1,7 +1,7 @@
 """Interactive Pygame front-end for the mobile robot pathfinding simulator.
 
 Draw obstacles on a grid, place a start and a goal cell, plan a path with A*
-and watch a differential-drive robot follow it.
+and watch a differential-drive robot follow it with one of four controllers.
 
 Controls
 --------
@@ -11,6 +11,7 @@ SPACE               plan a path with A*
 S                   start / pause the robot
 R                   reset the robot to the start (keeps the map and path)
 C                   clear everything
+0 / 1 / 2 / 3       controller: go-to-point / Pure Pursuit / Stanley / Kanayama (Lyapunov)
 ESC                 quit
 """
 
@@ -18,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Callable
 from enum import Enum, auto
 from pathlib import Path
 
@@ -34,12 +36,21 @@ from robot_sim import (
     path_to_waypoints,
     twist_from_wheel_speeds,
 )
+from robot_sim.tracking import (
+    KanayamaController,
+    PurePursuitController,
+    ReferencePath,
+    StanleyController,
+    TrackingConfig,
+)
+from robot_sim.tracking.live import LiveTrackingSimulation
+from robot_sim.tracking.planning import path_from_cells
 
 LOGGER = logging.getLogger(__name__)
 
 # --- Layout -------------------------------------------------------------------
 ARENA_PX = 700  # square drawing area for the grid
-STATUS_BAR_PX = 72  # text panel under the grid
+STATUS_BAR_PX = 96  # text panel under the grid
 WINDOW_SIZE = (ARENA_PX, ARENA_PX + STATUS_BAR_PX)
 FPS = 60  # render rate only; physics uses a fixed time step
 
@@ -49,6 +60,7 @@ CELL_SIZE_M = 0.5  # 10 x 10 cells -> 5 m x 5 m arena
 PIXELS_PER_METRE = ARENA_PX / (GRID_CELLS * CELL_SIZE_M)
 ROBOT_PARAMS = RobotParams(wheelbase=0.30, max_wheel_speed=0.80)
 CONTROLLER_CONFIG = ControllerConfig()
+TRACKING_CONFIG = TrackingConfig(reference_speed=0.4)
 ROBOT_DRAW_SIZE_M = 0.36
 TRAIL_MAX_POINTS = 2000
 
@@ -67,6 +79,31 @@ DARK_GREY = (40, 40, 40)
 LIGHT_PURPLE = (200, 160, 220)
 PANEL_BG = (235, 235, 240)
 ERROR_RED = (190, 30, 30)
+REFERENCE_PATH_COLOUR = (90, 20, 110)
+REFERENCE_POINT_COLOUR = (240, 110, 30)
+
+
+class ControllerMode:
+    """One selectable controller: its key, its label and how to build its tracker."""
+
+    def __init__(self, label: str, factory: Callable[[ReferencePath], object] | None) -> None:
+        self.label = label
+        self.factory = factory  # None = the original go-to-point waypoint follower
+
+
+CONTROLLER_MODES: dict[str, ControllerMode] = {
+    "go_to_point": ControllerMode("Go-to-point (waypoints)", None),
+    "pure_pursuit": ControllerMode("Pure Pursuit", lambda p: PurePursuitController(p, TRACKING_CONFIG)),
+    "stanley": ControllerMode("Stanley", lambda p: StanleyController(p, TRACKING_CONFIG)),
+    "kanayama": ControllerMode("Kanayama (Lyapunov)", lambda p: KanayamaController(p, TRACKING_CONFIG)),
+}
+MODE_KEYS = {
+    pygame.K_0: "go_to_point",
+    pygame.K_1: "pure_pursuit",
+    pygame.K_2: "stanley",
+    pygame.K_3: "kanayama",
+}
+DEFAULT_MODE = "kanayama"
 
 
 class SimState(Enum):
@@ -110,7 +147,9 @@ class SimulatorApp:
         self.start: Cell | None = None
         self.goal: Cell | None = None
         self.path: list[Cell] | None = None
-        self.simulation: NavigationSimulation | None = None
+        self.reference: ReferencePath | None = None  # smoothed path for the tracking controllers
+        self.controller_mode = DEFAULT_MODE
+        self.simulation: NavigationSimulation | LiveTrackingSimulation | None = None
         self.trail: list[tuple[float, float]] = []
         self.state = SimState.EDITING
         self.message = "Left click: place START, then GOAL, then obstacles."
@@ -130,8 +169,19 @@ class SimulatorApp:
     def is_editable(self) -> bool:
         return self.state in (SimState.EDITING, SimState.READY, SimState.ARRIVED)
 
+    def _next_step(self) -> str:
+        """What the user has to do next to get a runnable plan."""
+        if self.start is None:
+            return "Left click to place the START."
+        if self.goal is None:
+            return "Left click to place the GOAL."
+        return "Press SPACE to plan a path."
+
     def _invalidate_plan(self) -> None:
+        if self.path is not None:
+            self._info(f"Map changed, so the old path was cleared. {self._next_step()}")
         self.path = None
+        self.reference = None
         self.simulation = None
         self.trail = []
         self.state = SimState.EDITING
@@ -195,7 +245,7 @@ class SimulatorApp:
     def plan(self) -> None:
         """Run A* and, on success, place the robot at the start cell."""
         if self.start is None or self.goal is None:
-            self._error("Place both a START and a GOAL before planning.")
+            self._error(f"Cannot plan yet. {self._next_step()}")
             return
         path = astar(self.grid, self.start, self.goal)
         if path is None:
@@ -203,24 +253,42 @@ class SimulatorApp:
             self._error("No path found: the goal is blocked by obstacles. Edit the map.")
             return
         self.path = path
+        self.reference = path_from_cells(self.grid, path)
         self._reset_robot()
         self._info(f"Path found: {len(path) - 1} moves. Press S to start the robot.")
 
     def _reset_robot(self) -> None:
-        assert self.path is not None and self.start is not None
+        assert self.path is not None and self.start is not None and self.reference is not None
         start_x, start_y = self.grid.cell_center(self.start)
-        self.simulation = NavigationSimulation(
-            start_pose=Pose(start_x, start_y, 0.0),
-            waypoints=path_to_waypoints(self.grid, self.path),
-            robot=ROBOT_PARAMS,
-            controller=CONTROLLER_CONFIG,
-        )
+        # The robot starts aligned with the first leg of the path.
+        start_pose = Pose(start_x, start_y, self.reference.point_at(0.0)[2])
+        factory = CONTROLLER_MODES[self.controller_mode].factory
+        if factory is None:
+            self.simulation = NavigationSimulation(
+                start_pose=start_pose,
+                waypoints=path_to_waypoints(self.grid, self.path),
+                robot=ROBOT_PARAMS,
+                controller=CONTROLLER_CONFIG,
+            )
+        else:
+            controller = factory(self.reference)
+            self.simulation = LiveTrackingSimulation(self.reference, controller, start_pose, ROBOT_PARAMS)
         self.trail = [(start_x, start_y)]
         self.state = SimState.READY
 
+    def select_controller(self, mode: str) -> None:
+        """Switch the controller; a planned robot is reset to the start with the new one."""
+        self.controller_mode = mode
+        label = CONTROLLER_MODES[mode].label
+        if self.path is None:
+            self._info(f"Controller: {label}. {self._next_step()}")
+            return
+        self._reset_robot()
+        self._info(f"Controller: {label}. Robot reset to start. Press S to run.")
+
     def reset_robot(self) -> None:
         if self.path is None:
-            self._error("Nothing to reset: plan a path first (SPACE).")
+            self._error(f"Nothing to reset: no path is planned. {self._next_step()}")
             return
         self._reset_robot()
         self._info("Robot reset to start. Press S to run.")
@@ -232,6 +300,19 @@ class SimulatorApp:
         self._invalidate_plan()
         self._info("Cleared. Left click: place START, then GOAL, then obstacles.")
 
+    def recover_from_error(self, exc: Exception) -> None:
+        """Stop the run after an unexpected error and return to a safe, editable state.
+
+        The map, start and goal are kept so the user can simply re-plan.
+        """
+        self.end_drag()
+        self.path = None
+        self.reference = None
+        self.simulation = None
+        self.trail = []
+        self.state = SimState.EDITING
+        self._error(f"Unexpected error ({type(exc).__name__}: {exc}). Run stopped; details in the console.")
+
     def toggle_run(self) -> None:
         if self.state in (SimState.READY, SimState.PAUSED):
             self.state = SimState.RUNNING
@@ -242,7 +323,7 @@ class SimulatorApp:
         elif self.state == SimState.ARRIVED:
             self._info("Goal already reached. Press R to replay or edit the map.")
         else:
-            self._error("Plan a path first: press SPACE.")
+            self._error(f"Cannot start: no path is planned. {self._next_step()}")
 
     # ------------------------------------------------------------------ events
     def handle_event(self, event: pygame.event.Event) -> bool:
@@ -271,6 +352,8 @@ class SimulatorApp:
             self.reset_robot()
         elif key == pygame.K_c:
             self.clear()
+        elif key in MODE_KEYS:
+            self.select_controller(MODE_KEYS[key])
         return True
 
     def _handle_mouse(self, event: pygame.event.Event) -> None:
@@ -297,8 +380,12 @@ class SimulatorApp:
         if self.simulation.advance(real_dt) > 0:
             self.trail.append((self.simulation.pose.x, self.simulation.pose.y))
             del self.trail[:-TRAIL_MAX_POINTS]
-        if self.simulation.is_finished:
-            self.state = SimState.ARRIVED
+        if not self.simulation.is_finished:
+            return
+        self.state = SimState.ARRIVED
+        if getattr(self.simulation, "stalled", False):
+            self._error(f"Controller stopped short of the goal after {self.simulation.elapsed:.2f} s.")
+        else:
             self._info(f"Goal reached in {self.simulation.elapsed:.2f} s (simulated).")
 
     # ------------------------------------------------------------------ drawing
@@ -309,6 +396,7 @@ class SimulatorApp:
         self._draw_path_and_trail(screen)
         if self.simulation is not None:
             self._draw_robot(screen, self.simulation.pose)
+        self._draw_reference_point(screen)
         self._draw_status(screen, font)
 
     def _cell_rect(self, cell: Cell) -> pygame.Rect:
@@ -334,11 +422,22 @@ class SimulatorApp:
             pygame.draw.line(screen, GREY, (offset, 0), (offset, ARENA_PX))
 
     def _draw_path_and_trail(self, screen: pygame.Surface) -> None:
-        if self.path and len(self.path) > 1:
+        is_tracking = CONTROLLER_MODES[self.controller_mode].factory is not None
+        if is_tracking and self.reference is not None:
+            # Tracking controllers follow the smoothed path, so draw that instead of the cell polyline.
+            points = [world_to_screen(*p) for p in self.reference.points]
+            pygame.draw.lines(screen, REFERENCE_PATH_COLOUR, False, points, 3)
+        elif self.path and len(self.path) > 1:
             points = [world_to_screen(*self.grid.cell_center(c)) for c in self.path]
             pygame.draw.lines(screen, PURPLE, False, points, 3)
         if len(self.trail) > 1:
             pygame.draw.lines(screen, BLUE, False, [world_to_screen(*p) for p in self.trail], 2)
+
+    def _draw_reference_point(self, screen: pygame.Surface) -> None:
+        """Kanayama's virtual reference robot, drawn on top so the sprite never hides it."""
+        reference_point = getattr(self.simulation, "reference_point", None)
+        if reference_point is not None:
+            pygame.draw.circle(screen, REFERENCE_POINT_COLOUR, world_to_screen(*reference_point), 7, 3)
 
     def _draw_robot(self, screen: pygame.Surface, pose: Pose) -> None:
         center = world_to_screen(pose.x, pose.y)
@@ -369,20 +468,55 @@ class SimulatorApp:
         colour = ERROR_RED if self.message_is_error else DARK_GREY
         screen.blit(font.render(self.message, True, colour), (10, ARENA_PX + 8))
         screen.blit(font.render(self._telemetry_text(), True, DARK_GREY), (10, ARENA_PX + 30))
+        controller_text = (
+            f"Controller [{self._mode_key_label()}]: {CONTROLLER_MODES[self.controller_mode].label}"
+            "   (0 go-to-point | 1 Pure Pursuit | 2 Stanley | 3 Kanayama)"
+        )
+        screen.blit(font.render(controller_text, True, DARK_GREY), (10, ARENA_PX + 52))
         help_text = "SPACE plan | S start/pause | R reset | C clear | ESC quit"
-        screen.blit(font.render(help_text, True, GREY), (10, ARENA_PX + 50))
+        screen.blit(font.render(help_text, True, GREY), (10, ARENA_PX + 74))
+
+    def _mode_key_label(self) -> str:
+        return next(pygame.key.name(k) for k, mode in MODE_KEYS.items() if mode == self.controller_mode)
 
     def _telemetry_text(self) -> str:
         sim = self.simulation
         if sim is None:
             return f"State: {self.state.name}"
         v, omega = twist_from_wheel_speeds(sim.wheels, sim.robot.wheelbase)
-        return (
+        common = (
             f"State: {self.state.name}  t={sim.elapsed:5.2f}s  "
-            f"vL={sim.wheels.left:+.2f}  vR={sim.wheels.right:+.2f} m/s  "
+            f"vL={sim.wheels.left:+.2f}  vR={sim.wheels.right:+.2f}  "
             f"v={v:+.2f} m/s  w={omega:+.2f} rad/s  "
-            f"wp {min(sim.follower.index + 1, len(sim.follower.waypoints))}/{len(sim.follower.waypoints)}"
         )
+        if isinstance(sim, LiveTrackingSimulation):
+            return common + f"e={100 * sim.cross_track:+5.1f} cm"
+        waypoints = len(sim.follower.waypoints)
+        return common + f"wp {min(sim.follower.index + 1, waypoints)}/{waypoints}"
+
+
+def run_frame(
+    app: SimulatorApp,
+    events: list[pygame.event.Event],
+    real_dt: float,
+    screen: pygame.Surface,
+    font: pygame.font.Font,
+) -> bool:
+    """Process one frame. Returns False when the app should quit.
+
+    Any unexpected exception is logged with its traceback and shown in the status
+    bar; the simulator then returns to a safe editing state instead of crashing.
+    """
+    running = True
+    try:
+        for event in events:
+            running = app.handle_event(event) and running
+        app.update(real_dt)
+    except Exception as exc:  # noqa: BLE001 - last-resort guard of the GUI loop
+        LOGGER.exception("Unexpected error in the simulator loop")
+        app.recover_from_error(exc)
+    app.draw(screen, font)
+    return running
 
 
 def main() -> None:
@@ -399,10 +533,7 @@ def main() -> None:
     running = True
     while running:
         real_dt = clock.tick(FPS) / 1000.0
-        for event in pygame.event.get():
-            running = app.handle_event(event) and running
-        app.update(real_dt)
-        app.draw(screen, font)
+        running = run_frame(app, pygame.event.get(), real_dt, screen, font)
         pygame.display.flip()
     pygame.quit()
 
