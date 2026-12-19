@@ -118,3 +118,51 @@ def test_right_click_on_empty_cell_keeps_plan():
     click(app, (5, 5), button=3)
     assert app.path is not None
     assert app.state is SimState.READY
+
+
+def run_to_end(app, seconds=40):
+    for _ in range(60 * seconds):
+        app.update(1 / 60)
+        if app.state is not SimState.RUNNING:
+            break
+
+
+@pytest.mark.parametrize("mode_key", [pygame.K_0, pygame.K_1, pygame.K_2, pygame.K_3])
+def test_every_controller_drives_an_astar_plan_to_the_goal(mode_key):
+    app = SimulatorApp(robot_image=None)
+    click(app, (0, 9))
+    click(app, (9, 0))
+    for row in range(2, 10):
+        click(app, (4, row))  # wall with a gap at the top forces two turns
+    key(app, mode_key)
+    key(app, pygame.K_SPACE)
+    key(app, pygame.K_s)
+    run_to_end(app)
+    app.draw(pygame.display.get_surface(), pygame.font.Font(None, 22))
+    assert app.state is SimState.ARRIVED, app.message
+
+
+def test_switching_controller_resets_the_robot_and_keeps_the_plan():
+    app = SimulatorApp()
+    click(app, (0, 0))
+    click(app, (9, 0))
+    key(app, pygame.K_SPACE)
+    key(app, pygame.K_s)
+    app.update(0.2)
+    key(app, pygame.K_1)
+    assert app.controller_mode == "pure_pursuit"
+    assert app.path is not None
+    assert app.state is SimState.READY
+    assert app.simulation.elapsed == 0.0
+    assert "Pure Pursuit" in app.message
+
+
+def test_tracking_modes_report_cross_track_error_in_telemetry():
+    app = SimulatorApp()
+    click(app, (0, 0))
+    click(app, (9, 0))
+    key(app, pygame.K_2)
+    key(app, pygame.K_SPACE)
+    assert "e=" in app._telemetry_text()
+    key(app, pygame.K_0)
+    assert "wp " in app._telemetry_text()
