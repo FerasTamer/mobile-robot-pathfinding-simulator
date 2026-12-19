@@ -108,3 +108,13 @@ def test_clear_resets_everything():
 
 def test_escape_quits():
     assert key(SimulatorApp(), pygame.K_ESCAPE) is False
+
+
+def test_right_click_on_empty_cell_keeps_plan():
+    app = SimulatorApp()
+    click(app, (0, 0))
+    click(app, (9, 0))
+    key(app, pygame.K_SPACE)
+    click(app, (5, 5), button=3)
+    assert app.path is not None
+    assert app.state is SimState.READY

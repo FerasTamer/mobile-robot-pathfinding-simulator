@@ -156,17 +156,21 @@ class SimulatorApp:
 
     def right_click(self, cell: Cell) -> None:
         """Erase whatever occupies the cell. Starts an erase drag."""
+        changed = True
         if cell == self.start:
             self.start = None
             self._info("Start removed. Left click to place a new START.")
         elif cell == self.goal:
             self.goal = None
             self._info("Goal removed. Left click to place a new GOAL.")
-        else:
+        elif cell in self.grid.obstacles:
             self.grid.remove_obstacle(cell)
+        else:
+            changed = False  # empty cell: keep the current plan
         self._drag_mode = "erase"
         self._last_drag_cell = cell
-        self._invalidate_plan()
+        if changed:
+            self._invalidate_plan()
 
     def drag_to(self, cell: Cell) -> None:
         """Continue a paint / erase drag; acts once per newly entered cell."""
@@ -175,10 +179,12 @@ class SimulatorApp:
         self._last_drag_cell = cell
         if cell in (self.start, self.goal):
             return
-        if self._drag_mode == "paint":
+        if self._drag_mode == "paint" and cell not in self.grid.obstacles:
             self.grid.add_obstacle(cell)
-        else:
+        elif self._drag_mode == "erase" and cell in self.grid.obstacles:
             self.grid.remove_obstacle(cell)
+        else:
+            return  # nothing changed: keep the current plan
         self._invalidate_plan()
 
     def end_drag(self) -> None:
@@ -258,7 +264,7 @@ class SimulatorApp:
             if self.is_editable:
                 self.plan()
             else:
-                self._error("Pause (S) or reset (R) the robot before re-planning.")
+                self._error("Reset (R) or clear (C) before re-planning.")
         elif key == pygame.K_s:
             self.toggle_run()
         elif key == pygame.K_r:
@@ -277,7 +283,7 @@ class SimulatorApp:
         if event.button not in (1, 3):
             return  # ignore wheel / middle button
         if not self.is_editable:
-            self._error("Robot is moving: press R (reset) or C (clear) before editing.")
+            self._error("Robot is running or paused: press R (reset) or C (clear) before editing.")
             return
         if event.button == 1:
             self.left_click(cell)
