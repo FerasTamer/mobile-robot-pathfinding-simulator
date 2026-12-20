@@ -32,6 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from robot_sim.grid_map import GridMap  # noqa: E402
 from robot_sim.kinematics import Pose, RobotParams  # noqa: E402
+from robot_sim.pathfinding import astar  # noqa: E402
 from robot_sim.tracking import (  # noqa: E402
     KanayamaController,
     PurePursuitController,
@@ -46,6 +47,7 @@ from robot_sim.tracking import (  # noqa: E402
     straight_path,
 )
 from robot_sim.tracking.planning import path_from_plan  # noqa: E402
+from robot_sim.tracking.reference_path import chaikin_smooth  # noqa: E402
 
 LOG = logging.getLogger("tracking_benchmark")
 OUT_DIR = Path(__file__).resolve().parents[1] / "docs" / "tracking"
@@ -96,6 +98,77 @@ def _draw_maze(ax) -> None:
         ax.add_patch(plt.Rectangle((x - size / 2, y - size / 2), size, size, color="#d9d9d9", lw=0))
     ax.set_xlim(0, MAZE.width)
     ax.set_ylim(0, MAZE.height)
+
+
+def max_feasible_curvature(speed: float, robot: RobotParams = ROBOT) -> float:
+    """Largest |κ| the robot can follow at forward speed ``speed`` without saturating a wheel.
+
+    Wheel speeds are v ± ωL/2 ≤ u_max, so |ω| ≤ 2(u_max − v)/L and |κ| = |ω|/v.
+    """
+    return 2 * (robot.max_wheel_speed - speed) / (robot.wheelbase * speed)
+
+
+def smoothing_table(max_iterations: int = 5) -> list[dict]:
+    """Length and peak curvature of the maze path after 0..max_iterations of Chaikin smoothing."""
+    cells = astar(MAZE, MAZE_START, MAZE_GOAL)
+    if cells is None:
+        raise RuntimeError("benchmark maze has no path")
+    centres = [MAZE.cell_center(c) for c in cells]
+    raw_length = sum(math.dist(a, b) for a, b in zip(centres, centres[1:], strict=False))
+    rows = [{"iterations": 0, "length": raw_length, "max_curvature": math.inf}]
+    for k in range(1, max_iterations + 1):
+        path = ReferencePath.from_polyline(chaikin_smooth(centres, k))
+        samples = [i * path.length / 2000 for i in range(2001)]
+        peak = max(abs(path.curvature_at(s)) for s in samples)
+        rows.append({"iterations": k, "length": path.length, "max_curvature": peak})
+    return rows
+
+
+def experiment_smoothing() -> list[dict]:
+    """Raw A* polyline vs Chaikin-smoothed paths, and their curvature against the robot's limit."""
+    cells = astar(MAZE, MAZE_START, MAZE_GOAL)
+    if cells is None:
+        raise RuntimeError("benchmark maze has no path")
+    centres = [MAZE.cell_center(c) for c in cells]
+    limit = max_feasible_curvature(NOMINAL_SPEED)
+    smoothed = {k: ReferencePath.from_polyline(chaikin_smooth(centres, k)) for k in (1, 3)}
+    colours = {1: "#f47230", 3: "#257de0"}  # categorical slots 2 and 1
+
+    fig, (ax_m, ax_k) = plt.subplots(1, 2, figsize=(12, 5.6), gridspec_kw={"width_ratios": [1, 1.4]})
+    _draw_maze(ax_m)
+    ax_m.plot(
+        *zip(*centres, strict=True),
+        color=REF,
+        lw=2,
+        ls="--",
+        marker="s",
+        markersize=4,
+        label="A* raw (κ = ∞ at corners)",
+    )
+    for k, path in smoothed.items():
+        pts = [path.point_at(i * path.length / 400)[:2] for i in range(401)]
+        label = f"Chaikin ×{k}" + (" (used)" if k == 3 else "")
+        ax_m.plot(*zip(*pts, strict=True), color=colours[k], lw=2, label=label)
+    ax_m.set_aspect("equal")
+    ax_m.set(xlabel="x (m)", ylabel="y (m)")
+    ax_m.set_title("A* plan before and after smoothing", loc="left")
+    ax_m.legend(loc="upper center", bbox_to_anchor=(0.5, -0.12), ncol=3, fontsize=8)
+
+    for k, path in smoothed.items():
+        s = [i * path.length / 2000 for i in range(2001)]
+        ax_k.plot(s, [abs(path.curvature_at(v)) for v in s], color=colours[k], lw=1.6, label=f"Chaikin ×{k}")
+    ax_k.axhline(
+        limit,
+        color=INK,
+        lw=1.2,
+        ls="--",
+        label=f"wheel-limit curvature at {NOMINAL_SPEED} m/s ({limit:.1f} 1/m)",
+    )
+    ax_k.set(xlabel="arc length s (m)", ylabel="|κ| (1/m)")
+    ax_k.set_title("Curvature the controller must follow", loc="left")
+    ax_k.legend(loc="upper center", bbox_to_anchor=(0.5, -0.12), ncol=3, fontsize=8)
+    _save(fig, "astar_smoothing.png")
+    return smoothing_table()
 
 
 def _style() -> None:
@@ -334,6 +407,8 @@ def main() -> None:
     experiment_speed(rows)
     experiment_lag(rows)
     experiment_noise(rows)
+    for row in experiment_smoothing():
+        LOG.info("chaikin %(iterations)d: length %(length).2f m, max |k| %(max_curvature).2f 1/m", row)
     write_outputs(rows)
 
 
